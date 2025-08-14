@@ -10,39 +10,75 @@ app.use(cors());
 app.use(express.json());
 
 const GOOGLE_API_KEY = process.env.GOOGLE_API_KEY || "YOUR_API_KEY_HERE";
+const PROXIES = process.env.PROXIES ? process.env.PROXIES.split(',') : [];
+let proxyIndex = 0;
+
+const getNextProxy = () => {
+  if (PROXIES.length === 0) return null;
+  const proxy = PROXIES[proxyIndex];
+  proxyIndex = (proxyIndex + 1) % PROXIES.length;
+  return proxy;
+};
+
+const getPlaceDetails = async (placeId) => {
+  const detailsUrl = `https://maps.googleapis.com/maps/api/place/details/json?place_id=${placeId}&fields=formatted_address,plus_code,opening_hours,international_phone_number,website,price_level,url,editorial_summary&key=${GOOGLE_API_KEY}`;
+  try {
+    const proxy = getNextProxy();
+    const { data } = await axios.get(detailsUrl, { proxy });
+    return data.result;
+  } catch (error) {
+    console.error(`Failed to get details for place_id: ${placeId}`, error.message);
+    return null;
+  }
+};
 
 app.post('/scrape', async (req, res) => {
-  const { city, keyword } = req.body;
+  const { city, keyword, areas } = req.body;
+  const searchQueries = areas && areas.length > 0 ? areas.map(area => `${keyword} ${area} ${city}`) : [`${keyword} ${city}`];
+
+  const allResults = new Map();
 
   try {
-    const geoResp = await axios.get(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(city)}&key=${GOOGLE_API_KEY}`);
-    const location = geoResp.data.results[0]?.geometry.location;
+    for (const query of searchQueries) {
+      console.log(`🔍 Searching for "${query}"...`);
 
-    if (!location) return res.status(404).json({ error: 'Location not found' });
+      const geoResp = await axios.get(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(query)}&key=${GOOGLE_API_KEY}`, { proxy: getNextProxy() });
+      const location = geoResp.data.results[0]?.geometry.location;
 
-    console.log(`📍 Coordinates for ${city}: lat=${location.lat}, lng=${location.lng}`); // ✅ Debug logging
-
-    const results = [];
-    let pagetoken = null;
-
-    do {
-      const url = `https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${location.lat},${location.lng}&radius=50000&keyword=${encodeURIComponent(keyword)}&key=${GOOGLE_API_KEY}${pagetoken ? `&pagetoken=${pagetoken}` : ''}`;
-      const { data } = await axios.get(url);
-      if (data.results) results.push(...data.results);
-      pagetoken = data.next_page_token;
-      if (pagetoken) await new Promise(resolve => setTimeout(resolve, 2000));
-    } while (pagetoken && results.length < 60);
-
-    const enrichedResults = await Promise.all(results.map(async (place) => {
-      const detailsUrl = `https://maps.googleapis.com/maps/api/place/details/json?place_id=${place.place_id}&fields=formatted_address,plus_code,opening_hours,international_phone_number,website,price_level,url,editorial_summary&key=${GOOGLE_API_KEY}`;
-      try {
-        const { data } = await axios.get(detailsUrl);
-        return { ...place, ...data.result };
-      } catch (error) {
-        console.error(`Failed to get details for place_id: ${place.place_id}`, error.message);
-        return place;
+      if (!location) {
+        console.warn(`📍 Location not found for "${query}"`);
+        continue;
       }
-    }));
+
+      console.log(`📍 Coordinates for ${query}: lat=${location.lat}, lng=${location.lng}`);
+
+      let pagetoken = null;
+      do {
+        const url = `https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${location.lat},${location.lng}&radius=50000&keyword=${encodeURIComponent(keyword)}&key=${GOOGLE_API_KEY}${pagetoken ? `&pagetoken=${pagetoken}` : ''}`;
+
+        const { data } = await axios.get(url, { proxy: getNextProxy() });
+
+        if (data.results) {
+          for (const place of data.results) {
+            if (!allResults.has(place.place_id)) {
+              allResults.set(place.place_id, place);
+            }
+          }
+        }
+
+        pagetoken = data.next_page_token;
+        if (pagetoken) await new Promise(resolve => setTimeout(resolve, 2000));
+      } while (pagetoken && allResults.size < 120);
+
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    }
+
+    const enrichedResults = [];
+    for (const place of Array.from(allResults.values())) {
+      const details = await getPlaceDetails(place.place_id);
+      enrichedResults.push({ ...place, ...details });
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
 
     const formatted = enrichedResults.map(place => ({
       business_name: place.name,
